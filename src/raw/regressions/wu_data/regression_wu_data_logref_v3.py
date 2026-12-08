@@ -1,0 +1,187 @@
+# -*- coding: utf-8 -*-
+# Effect of team size on CD_max (Wu et al., 2019) with log(reference count) as control (Table S6, Fig. S16).
+# Otherwise as regression_wu_data_replicate_stata_v3.py.
+
+import os
+from pathlib import Path
+
+import pandas as pd
+import numpy as np
+import statsmodels.api as sm
+
+REGRESSION_INPUT_DIR = Path(os.environ.get("CD_INDEX_REGRESSION_INPUT_DIR", "path/to/SciSciNet"))
+REGRESSION_OUTPUT_DIR = Path(os.environ.get("CD_INDEX_REGRESSION_OUTPUT_DIR", "regression_results/wu_data_v3"))
+REGRESSION_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+# ----------------------------
+# Read and prepare the data
+# ----------------------------
+data = pd.read_csv(REGRESSION_INPUT_DIR / "SciSciNet_1930_2017_journal_excluding_art_history_philosophy_nan_processed_10y_and_max_window_v3.csv")
+
+# Keep relevant columns
+data = data[["PaperID", "cd_max", "year", "Field_Name", "Team_Size", "references_before_month", "forward_citations_5"]]
+
+# 1945–2017 window
+mask = (data["year"] >= 1945) & (data["year"] <= 2017)
+data = data[mask]
+data.reset_index(drop=True, inplace=True)
+
+# Require at least one backward reference and one 5y forward citation
+mask = (data["references_before_month"] > 0) & (data["forward_citations_5"] > 0)
+data = data[mask]
+data.reset_index(drop=True, inplace=True)
+
+# Rename for consistency with later code
+data = data.rename(columns={"references_before_month": "references", "year": "Year"})
+
+# Drop rows with missing essentials
+data = data.dropna(subset=["cd_max", "Year", "Field_Name", "Team_Size"])
+data.reset_index(drop=True, inplace=True)
+
+# Convert Year and Team_Size to integers
+data["Year"] = data["Year"].astype(int)
+data["Team_Size"] = data["Team_Size"].astype(int)
+
+# Subset data to entries from replication data provided by Wu et al. (2019) 
+wu_data_raw=pd.read_csv(REGRESSION_INPUT_DIR / "wu_data_1945_2017_paper_id.csv")
+wu_data_paper_ids=wu_data_raw.PaperID.values
+mask=data.PaperID.isin(wu_data_paper_ids)
+data=data[mask]
+data.reset_index(drop=True, inplace=True)
+
+# ----------------------------
+# Construct controls (field × year aggregates)
+# ----------------------------
+group_keys = ["Year", "Field_Name"]
+
+data["no_of_papers_subfield_t"] = data.groupby(group_keys)["PaperID"].transform("size")
+data["no_of_references_subfield_t"] = data.groupby(group_keys)["references"].transform("sum")
+data["no_of_authors_subfield_t"] = data.groupby(group_keys)["Team_Size"].transform("sum")
+
+data["no_of_references_mean_subfield_t"] = (
+    data["no_of_references_subfield_t"] / data["no_of_papers_subfield_t"]
+)
+data["no_of_authors_mean_subfield_t"] = (
+    data["no_of_authors_subfield_t"] / data["no_of_papers_subfield_t"]
+)
+
+# ----------------------------
+# Fixed effects via dummies
+# (Stata: i.team_size and absorb(fields); we include field dummies explicitly)
+# ----------------------------
+# Team size dummies with Team size equal to one as the reference category and maximum Team size 11 
+data['Team_Size'] = data['Team_Size'].clip(upper=11)
+team_size_dummies = pd.get_dummies(data["Team_Size"], prefix="Team_Size")
+base_team_size_col = "Team_Size_1"
+if base_team_size_col in team_size_dummies.columns:
+    team_size_dummies = team_size_dummies.drop(columns=[base_team_size_col])
+
+# Field fixed effects (absorb(fields) in Stata). Drop one to avoid collinearity.
+field_dummies = pd.get_dummies(data["Field_Name"], prefix="Field")
+# Choose a stable baseline (first column alphabetically)
+field_base_col = sorted(field_dummies.columns)[0]
+field_dummies = field_dummies.drop(columns=[field_base_col])
+
+# Add controls for the references
+data["log_references"] = np.log(data["references"])
+
+# ----------------------------
+# Design matrix and outcome
+# ----------------------------
+X = pd.concat(
+    [
+        team_size_dummies,
+        field_dummies,
+        data[["no_of_authors_mean_subfield_t", "no_of_references_mean_subfield_t", "no_of_papers_subfield_t", "log_references"]],
+    ],
+    axis=1,
+).astype(float)
+
+# Add intercept explicitly
+X = sm.add_constant(X, has_constant="add")
+
+y = data["cd_max"].astype(float)
+
+# ----------------------------
+# Fit OLS with heteroskedasticity-robust (HC1) covariance (Stata's robust)
+# ----------------------------
+ols_res = sm.OLS(y, X, hasconst=True).fit(cov_type="HC1")
+
+# ----------------------------
+# Coefficient table with robust SEs and 95% CIs
+# ----------------------------
+conf = ols_res.conf_int(alpha=0.05)
+coef_table = pd.DataFrame(
+    {
+        "coef": ols_res.params,
+        "robust_se": ols_res.bse,
+        "t": ols_res.tvalues,
+        "p>|t|": ols_res.pvalues,
+        "ci_lower": conf[0],
+        "ci_upper": conf[1],
+    }
+)
+coef_table.index.name = "variable"
+coef_table.sort_index(inplace=True)
+
+print("\nAdjusted R-squared (OLS with robust SEs):", round(ols_res.rsquared_adj, 6))
+print("\nRobust coefficient table (HC1) for n={0} observations:".format(len(data)))
+print(coef_table.head(15))  # print a snippet; save full table below
+
+# Save full coefficient table to CSV
+coef_table.to_csv(REGRESSION_OUTPUT_DIR / "regression_wu_data_coef_table_logref_v3.csv")
+
+# ----------------------------
+# MARGINS by team size (average adjusted predictions) + 95% CIs
+# Stata: `margins team size` using robust VCE and the delta method.
+# We produce the mean predicted value if EVERY observation were set to team size = t,
+# while holding everything else as observed (including fields, references, and controls).
+# SE is computed as sqrt(xbar' * V_beta * xbar), where xbar is the column-wise mean
+# of the counterfactual design matrix and V_beta is the robust covariance of params.
+# ----------------------------
+team_sizes = np.sort(data["Team_Size"].unique())
+
+# Identify team size-dummy columns present in X (e.g., Team_Size_1, Team_Size_2, ...; base team size omitted)
+team_size_cols = [c for c in X.columns if c.startswith("Team_Size_")]
+cov_beta = ols_res.cov_params().values  # robust covariance matrix
+beta = ols_res.params.values
+
+margins_records = []
+
+# Set one category at a time; all others stay 0
+for t in team_sizes:
+    # Start from X and zero out all team size dummies
+    X_cf = X.copy()
+    X_cf.loc[:, team_size_cols] = 0.0
+
+    # If the team size has an explicit dummy column, flip it on; otherwise it's the base category (all zeros)
+    col_t = f"Team_Size_{t}"
+    if col_t in X_cf.columns:
+        X_cf[col_t] = 1.0
+    # else: base category -> all team-size dummies remain 0
+
+    # Mean design vector across observations (xbar), including the intercept
+    xbar = X_cf.mean(axis=0).values  # shape: (k,)
+
+    # Margin (mean prediction) and robust SE via delta method
+    margin = float(np.dot(xbar, beta))
+    se = float(np.sqrt(xbar @ cov_beta @ xbar))
+    ci_lo = margin - 1.96 * se
+    ci_hi = margin + 1.96 * se
+
+    margins_records.append(
+        {"Team_Size": int(t), "margins": margin, "se": se, "ci_lower": ci_lo, "ci_upper": ci_hi}
+    )
+
+margins_df = pd.DataFrame(margins_records).sort_values("Team_Size").reset_index(drop=True)
+print("\nMargins (first 10 rows):")
+print(margins_df.head(10))
+
+# Save margins
+margins_df.to_csv(REGRESSION_OUTPUT_DIR / "regression_wu_data_margins_logref_v3.csv", index=False)
+
+# ----------------------------
+# Summary of the saved files
+# ----------------------------
+print("\nModel fitted with HC1 robust covariance. Full coefficient table saved to 'regression_wu_data_coef_table_logref_v3.csv'.")
+print("Team size margins with 95% CIs saved to 'regression_wu_data_margins_logref_v3.csv'.")

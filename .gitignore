@@ -1,0 +1,14 @@
+# macOS
+.DS_Store
+
+# Python and Jupyter
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# Local path overrides (see config.py)
+local_config.py
+
+# Data from the deposit and figures written by the notebooks
+data/
+figures/
